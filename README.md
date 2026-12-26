@@ -14,7 +14,17 @@ Run once in PowerShell. The command creates a dedicated clone and stops if that 
 $d="$env:LOCALAPPDATA\Gitcommitfidgit"; git clone https://github.com/DannyDanhammer/Gitcommitfidgit.git "$d"; if ($LASTEXITCODE -eq 0) { powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$d\Gitcommitfidgit.ps1" -Mode Install }
 ```
 
-The first check-in runs immediately and counts toward today's total. A late installation can shorten the first day. The task checks every five minutes while you are signed in. Keep the PC on and online. Sleep, sign-out, unavailable credentials and network failures can reduce the total. A missed group of slots produces at most one catch-up push when the job resumes.
+The first check-in runs immediately and counts toward today's total. A late installation can shorten the first day. Windows launches the runner only at planned check-ins. The first check-in each day schedules the rest of that day and the next morning. No five-minute polling. Keep the PC on and online. Sleep, sign-out, unavailable credentials and network failures can reduce the total. A missed group of slots produces at most one catch-up push when the job resumes.
+
+## Upgrade an existing Windows task
+
+Run once in Windows PowerShell in the same account that installed the task. The following command fast-forwards the dedicated clone and replaces the five-minute trigger and installed runner. It keeps your configured range and makes no immediate commit. It also disables the old root FreeMoney task only if its sole action matches the original RunFreeMoney.bat launcher in your profile. Omit -DisableLegacy to leave it alone.
+
+```powershell
+$d="$env:LOCALAPPDATA\Gitcommitfidgit"; git -C "$d" pull --ff-only origin main; if ($LASTEXITCODE -eq 0) { powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$d\Gitcommitfidgit.ps1" -Mode Upgrade -DisableLegacy }
+```
+
+Use Status below to check the next run. Installing or upgrading enables Gitcommitfidgit-Daily. PowerShell may still briefly show a console at an actual check-in. The task needs a signed-in user and network access to push.
 
 ## Change the range
 
@@ -36,4 +46,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Gitco
 
 Remove unregisters the task and keeps the clone and history. The task is named `Gitcommitfidgit-Daily`. Its installed script, plan, settings and activity.log live under `.git\fidgit` in the dedicated clone. Review script changes before reinstalling to update the scheduled copy.
 
-Keep edits in a separate working clone. The job stops for a dirty working tree, unexpected local commits or a changed remote during a retry. It never force-pushes. A failed push retains the pending commit for retry. If the task stalls, inspect activity.log and run Status before changing anything.
+Keep edits in a separate working clone. The job stops for a dirty working tree, unexpected local commits or a changed remote during a retry. It never force-pushes. A failed push retains the pending commit for retry at the next scheduled check-in. If the task stalls, inspect activity.log and run Status before changing anything.

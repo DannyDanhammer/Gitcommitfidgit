@@ -1,9 +1,10 @@
 #requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('Install','Run','Status','Remove')][string]$Mode='Status',
+    [ValidateSet('Install','Upgrade','Run','Status','Remove')][string]$Mode='Status',
     [ValidateRange(1,24)][int]$Min=3,
-    [ValidateRange(1,24)][int]$Max=5
+    [ValidateRange(1,24)][int]$Max=5,
+    [switch]$DisableLegacy
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -54,6 +55,25 @@ function New-Day($Now,$Low,$High,[bool]$First) {
     })
     [pscustomobject]@{Date=$Now.ToString('yyyy-MM-dd');Minutes=$minutes;Done=0;Pending=''}
 }
+function Get-TriggerPlan($Day,$Now,$High) {
+    # Only actual check-ins launch the runner. The daily trigger is tomorrow's
+    # first check-in and remains a recovery point after extended downtime.
+    foreach ($minute in $Day.Minutes) {
+        $at=$Now.Date.AddMinutes($minute)
+        if ($at -gt $Now) {New-ScheduledTaskTrigger -Once -At $at}
+    }
+    $first=Get-Random -Minimum 5 -Maximum ([int][Math]::Floor(1440/$High)-5)
+    New-ScheduledTaskTrigger -Daily -At $Now.Date.AddDays(1).AddMinutes($first)
+}
+function Disable-OldJob {
+    $legacy=Get-ScheduledTask -TaskPath '\' -TaskName 'FreeMoney' -ErrorAction SilentlyContinue
+    if (!$legacy) {return}
+    $expected=Join-Path $env:USERPROFILE 'Gitcommitfidgit\RunFreeMoney.bat'
+    if (@($legacy.Actions).Count -eq 1 -and $legacy.Actions[0].Execute.Trim('"') -eq $expected -and !$legacy.Actions[0].Arguments) {
+        $null=Disable-ScheduledTask -InputObject $legacy
+        Write-Host 'Disabled the legacy FreeMoney task. Its files are unchanged.'
+    } else {Write-Warning 'FreeMoney action differs from the legacy launcher. Left unchanged.'}
+}
 function Check-Repo {
     if ((Invoke-Repo remote get-url origin) -ne $remote -or (Invoke-Repo remote get-url --push origin) -ne $remote) {throw 'Unexpected origin. Use a dedicated HTTPS clone.'}
     if ((Invoke-Repo branch --show-current) -ne 'main') {throw 'Expected main.'}
@@ -101,58 +121,78 @@ function Run-Day($Day,$Now) {
     Add-Content $log "$(Get-Date -Format s) Push confirmed $head / slot $due"
 }
 if ($Mode -eq 'Remove') {
-    $task=Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    $task=Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
     if ($task) {
         if (!$task.Actions[0].Arguments.Contains($runner)) {throw 'This task belongs to another installation.'}
-        Unregister-ScheduledTask -TaskName $name -Confirm:$false
+        Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false
     }
     return
 }
-if ($Mode -eq 'Install') {
-    if ($Min -gt $Max) {throw 'Min exceeds Max.'}
+$setup=$Mode -in 'Install','Upgrade'
+if ($setup) {
+    if ($Mode -eq 'Upgrade' -and (Test-Path $config)) {
+        $prior=Get-Content -Raw $config | ConvertFrom-Json
+        if (!$PSBoundParameters.ContainsKey('Min')) {$Min=$prior.Min}
+        if (!$PSBoundParameters.ContainsKey('Max')) {$Max=$prior.Max}
+    }
+    if ($Min -lt 1 -or $Min -gt $Max -or $Max -gt 24) {throw 'Invalid daily range.'}
     $git=(Get-Command git.exe -CommandType Application).Source
     Check-Repo
     $null=Invoke-Repo var GIT_AUTHOR_IDENT
     $null=Invoke-Repo var GIT_COMMITTER_IDENT
-    Invoke-Repo push --dry-run origin HEAD:refs/heads/main
+    if ($Mode -eq 'Install') {Invoke-Repo push --dry-run origin HEAD:refs/heads/main}
     $null=New-Item -ItemType Directory -Force -Path $state
 } elseif (!(Test-Path $config)) {throw 'Run -Mode Install first.'}
 $lock=[IO.File]::Open((Join-Path $state 'lock'),'OpenOrCreate','ReadWrite','None')
 try {
-    if ($Mode -eq 'Install') {
-        $action=New-ScheduledTaskAction -Execute "$PSHOME\powershell.exe" -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$runner+'" -Mode Run')
-        $task=Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
-        if ($task -and $task.Actions[0].Arguments -ne $action.Arguments) {throw 'Task already exists for another installation.'}
-        Copy-Item -LiteralPath $PSCommandPath -Destination $runner -Force
-        $trigger=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 5)
-        $opts=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 4)
-        $null=Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Settings $opts -Description 'Check the daily Gitcommitfidgit push schedule' -Force
-        Save-State $config ([pscustomobject]@{Min=$Min;Max=$Max;Git=$git})
-    }
-    $cfg=Get-Content -Raw $config | ConvertFrom-Json
+    $cfg=if ($setup) {[pscustomobject]@{Min=$Min;Max=$Max;Git=$git}} else {Get-Content -Raw $config | ConvertFrom-Json}
     $git=$cfg.Git
     $now=Get-Date
     $day=if (Test-Path $plan) {Get-Content -Raw $plan | ConvertFrom-Json}
     if ($Mode -eq 'Status') {
         "Daily range $($cfg.Min)-$($cfg.Max). Log $log"
+        Get-ScheduledTaskInfo -TaskName $name -TaskPath '\' | Select-Object LastRunTime,NextRunTime,LastTaskResult
         if ($day) {$day; $day.Minutes | ForEach-Object {$now.Date.AddMinutes($_).ToString('HH:mm')}}
         return
     }
-    if ($day -and $day.Pending -and $day.Date -ne $now.ToString('yyyy-MM-dd')) {
-        Run-Day $day $now
-        $day=New-Day $now $cfg.Min $cfg.Max $false
-        $day.Done=[Math]::Max(1,@($day.Minutes | Where-Object {$_ -le ($now.Hour*60+$now.Minute)}).Count)
-        Save-State $plan $day
-        return
+    $newDate=(!$day -or $day.Date -ne $now.ToString('yyyy-MM-dd'))
+    $initial=(!$day -and $Mode -eq 'Install')
+    if ($newDate) {
+        $pending=if ($day) {$day.Pending} else {''}
+        # A daily wake-up is itself a slot. A late wake-up compresses the day.
+        $day=New-Day $now $cfg.Min $cfg.Max ($Mode -ne 'Upgrade')
+        $day.Pending=$pending
+        if ($Mode -eq 'Upgrade') {
+            $day.Done=@($day.Minutes | Where-Object {$_ -le ($now.Hour*60+$now.Minute)}).Count
+        }
     }
-    if (!$day -or $day.Date -ne $now.ToString('yyyy-MM-dd')) {
-        $day=New-Day $now $cfg.Min $cfg.Max ($Mode -eq 'Install')
+    if ($setup -or $newDate) {
+        $triggers=@(Get-TriggerPlan $day $now $cfg.Max)
+        $task=Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
+        $argsText='-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$runner+'" -Mode Run'
+        if ($task -and (@($task.Actions).Count -ne 1 -or $task.Actions[0].Arguments -ne $argsText)) {throw 'Task belongs to another installation.'}
+        if ($setup) {
+            $action=New-ScheduledTaskAction -Execute "$PSHOME\powershell.exe" -Argument $argsText
+            $opts=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 4)
+            Copy-Item -LiteralPath $PSCommandPath -Destination $runner -Force
+            Save-State $config $cfg
+            $null=Register-ScheduledTask -TaskPath '\' -TaskName $name -Action $action -Trigger $triggers -Settings $opts -Description 'Run only at scheduled Gitcommitfidgit check-ins' -Force
+        } else {
+            if (!$task) {throw 'Scheduled task missing. Run -Mode Upgrade.'}
+            $null=Set-ScheduledTask -TaskPath '\' -TaskName $name -Trigger $triggers
+        }
         Save-State $plan $day
+        Add-Content $log "$(Get-Date -Format s) Installed $($triggers.Count) direct triggers"
+    }
+    if ($setup) {
+        if ($DisableLegacy) {Disable-OldJob}
+        $info=Get-ScheduledTaskInfo -TaskPath '\' -TaskName $name
+        "Daily range $($cfg.Min)-$($cfg.Max). Next scheduled run $($info.NextRunTime). Log $log"
+        if (!$initial) {return}
     }
     $env:GIT_TERMINAL_PROMPT='0'
     $env:GCM_INTERACTIVE='never'
     Run-Day $day $now
-    if ($Mode -eq 'Install') {"Task installed. Daily range $Min-$Max. Log $log"}
 } catch {
     Add-Content $log "$(Get-Date -Format s) $($_.Exception.Message)"
     throw
